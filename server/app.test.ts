@@ -200,3 +200,222 @@ test("模型解释口语后由用户确认，模型出错仍能使用本地指�
   assert.match(await agent([{ role: "user", content: "看看清单" }]), /整理书架/);
   assert.equal(tasks.list().length, 1);
 });
+
+test("没有指令词的完成说法按任务名的字面重合找到待办", async (t) => {
+  const { say, request } = await startConversation(t);
+  const pairs = [
+    ["取快递", "快递拿到了"],
+    ["剪头发", "头发剪了"],
+    ["发邮件", "邮件发了"],
+    ["吃药", "药吃了"],
+    ["开会", "会开完了"],
+    ["还房贷", "房贷还了"],
+    ["预约牙医", "预约好牙医了"],
+  ];
+  const done = async () =>
+    (await request("GET", "/api/tasks")).body
+      .filter((task: { done: boolean }) => task.done)
+      .map((task: { title: string }) => task.title);
+  for (const [title] of pairs) await say("记一下" + title);
+  assert.deepEqual(await done(), []);
+  for (const [title, utterance] of pairs) {
+    assert.match(await say(utterance), new RegExp("已完成「" + title + "」"));
+  }
+  assert.deepEqual(
+    await done(),
+    pairs.map(([title]) => title),
+  );
+});
+
+test("任务名会去掉口语填充词、标点和语气词", async (t) => {
+  const { say, request } = await startConversation(t);
+  await say("帮我记一下，给妈妈打电话");
+  await say("提醒我别忘记买牛奶");
+  await say("记一下「洗衣服」");
+  const titles = async () =>
+    (await request("GET", "/api/tasks")).body.map((task: { title: string }) => task.title);
+  assert.deepEqual(await titles(), ["给妈妈打电话", "买牛奶", "洗衣服"]);
+  await say("删掉买牛奶吧");
+  await say("帮我删除一下给妈妈打电话");
+  assert.deepEqual(await titles(), ["洗衣服"]);
+});
+
+test("常见的查看说法都能列出清单", async (t) => {
+  const { say } = await startConversation(t);
+  await say("提醒我今天交报告");
+  await say("记一下买牛奶");
+  await say("记一下取快递");
+  await say("牛奶买好了");
+  for (const utterance of ["我的待办", "任务列表", "看看我的待办"]) {
+    const answer = await say(utterance);
+    assert.match(answer, /待办（2）/);
+    assert.match(answer, /已完成（1）/);
+  }
+  for (const utterance of ["看看未完成的任务", "还有什么没做完的"]) {
+    const answer = await say(utterance);
+    assert.match(answer, /待办（2）/);
+    assert.doesNotMatch(answer, /已完成/);
+  }
+  const finished = await say("看看已完成的");
+  assert.match(finished, /已完成（1）/);
+  assert.doesNotMatch(finished, /待办（/);
+  assert.match(await say("今天要做什么？"), /交报告/);
+  assert.match(await say("今天有哪些任务到期？"), /今天到期 · 待办（1）\n· 交报告$/);
+  assert.match(await say("明天有什么任务？"), /明天没有到期的待办/);
+});
+
+test("指代不明确时先追问，确认序号后才改动", async (t) => {
+  const { say, request } = await startConversation(t);
+  await say("记一下取快递");
+  await say("记一下寄快递");
+  const question = await say("快递拿到了");
+  assert.match(question, /你要完成哪一项？请回复序号。/);
+  assert.match(question, /取快递[^]*寄快递/);
+  assert.equal(
+    (await request("GET", "/api/tasks")).body.some((task: { done: boolean }) => task.done),
+    false,
+  );
+  assert.match(await say("第一个"), /已完成「取快递」/);
+});
+
+test("重复提醒同名待办不会新增，而是更新到期日", async (t) => {
+  const { say, request } = await startConversation(t);
+  const monthAndDay = (offset: number) => {
+    const day = new Date();
+    day.setDate(day.getDate() + offset);
+    return day.getMonth() + 1 + "-" + day.getDate();
+  };
+  await say("记一下取快递");
+  assert.match(await say("提醒我明天取快递"), /已有「取快递」，已把到期日设为明天/);
+  assert.match(await say("提醒我后天取快递"), /已把到期日改为后天/);
+  assert.match(await say("记一下取快递"), /已经有待办「取快递」/);
+  const tasks = (await request("GET", "/api/tasks")).body;
+  assert.equal(tasks.length, 1);
+  const [title, done, dueDate] = [tasks[0].title, tasks[0].done, tasks[0].dueDate];
+  assert.deepEqual(
+    [title, done, dueDate.split("-").slice(1).map(Number).join("-")],
+    ["取快递", false, monthAndDay(2)],
+  );
+});
+
+test("批量操作先确认再执行，撤销后任务回到原来的位置", async (t) => {
+  const { say, request } = await startConversation(t);
+  const ids = async () =>
+    (await request("GET", "/api/tasks")).body.map((task: { id: string }) => task.id);
+  await say("记一下买牛奶");
+  await say("记一下取快递");
+  await say("记一下洗衣服");
+  await say("牛奶买好了");
+  const before = await ids();
+
+  assert.match(await say("都删掉"), /要删除全部 3 条任务吗？/);
+  assert.match(await say("取消"), /清单保持原样/);
+  assert.deepEqual(await ids(), before);
+
+  assert.match(await say("删除已完成的任务"), /要删除 1 条已完成的任务吗？/);
+  assert.match(await say("确认"), /已删除 1 条任务/);
+  assert.deepEqual(await ids(), before.slice(1));
+  assert.match(await say("撤销"), /已撤销/);
+  assert.deepEqual(await ids(), before);
+  assert.equal((await request("GET", "/api/tasks")).body[0].done, true);
+
+  assert.match(await say("全部标记为完成"), /要完成 2 条待办吗？/);
+  assert.match(await say("确认"), /已把 2 条待办标记为完成/);
+  assert.match(await say("撤销"), /已撤销/);
+  assert.deepEqual(
+    (await request("GET", "/api/tasks")).body.map((task: { done: boolean }) => task.done),
+    [true, false, false],
+  );
+
+  assert.match(await say("删除全部"), /要删除全部 3 条任务吗？/);
+  await say("确认");
+  assert.deepEqual(await ids(), []);
+  await say("撤销");
+  assert.deepEqual(await ids(), before);
+  assert.match(await say("都删掉了吗？"), /现在有 2 条待办、1 条已完成/);
+  assert.deepEqual(await ids(), before);
+});
+
+test("撤销可以逐步回退添加、完成和删除", async (t) => {
+  const { say, request } = await startConversation(t);
+  const open = async () =>
+    (await request("GET", "/api/tasks")).body
+      .filter((task: { done: boolean }) => !task.done)
+      .map((task: { title: string }) => task.title);
+  await say("记一下取快递");
+  await say("记一下买牛奶");
+  await say("记一下洗衣服");
+  const before = (await request("GET", "/api/tasks")).body.map((task: { id: string }) => task.id);
+
+  await say("删除买牛奶");
+  assert.deepEqual(await open(), ["取快递", "洗衣服"]);
+  assert.match(await say("撤销"), /已撤销：删除「买牛奶」/);
+  assert.deepEqual(
+    (await request("GET", "/api/tasks")).body.map((task: { id: string }) => task.id),
+    before,
+  );
+
+  await say("衣服洗好了");
+  await say("牛奶买好了");
+  assert.deepEqual(await open(), ["取快递"]);
+  await say("撤销");
+  await say("撤销");
+  assert.deepEqual(await open(), ["取快递", "买牛奶", "洗衣服"]);
+  // 撤销按后进先出回退，最后添加的最先被撤掉。
+  for (const step of ["洗衣服", "买牛奶", "取快递"]) {
+    assert.match(await say("撤销"), new RegExp("已撤销：添加「" + step + "」"));
+  }
+  assert.match(await say("撤销"), /没有可以撤销的操作/);
+});
+
+test("任务存储可以把任务放回原来的位置", async (t) => {
+  const { filename } = await startTestApp(t);
+  const store = createJsonTaskStore(filename);
+  const first = store.create("买牛奶");
+  const second = store.create("取快递");
+  store.remove(first.id);
+  store.insert({ ...first, priority: 1 }, 0);
+  const restored = createJsonTaskStore(filename).list();
+  assert.deepEqual(
+    restored.map((task) => task.id),
+    [first.id, second.id],
+  );
+  assert.equal(restored[0].priority, 1);
+});
+
+test("疑问、否定和计划只是在说进度，不会改动清单", async (t) => {
+  const { say, request } = await startConversation(t);
+  for (const title of ["吃药", "开会", "买牛奶", "喝水"]) await say("记一下" + title);
+  assert.match(await say("我忘记吃药了"), /「吃药」还没完成/);
+  assert.match(await say("我要去买牛奶了"), /「买牛奶」还没完成/);
+  assert.match(await say("药吃了一半"), /「吃药」还没完成/);
+  assert.match(await say("不要删掉买牛奶"), /「买牛奶」还没完成/);
+  await say("今天一共开了三个会，累死了");
+  await say("我刚喝了口水");
+  const tasks = (await request("GET", "/api/tasks")).body;
+  assert.equal(tasks.length, 4);
+  assert.equal(
+    tasks.some((task: { done: boolean }) => task.done),
+    false,
+  );
+});
+
+test("询问进度会回答现状，已完成的任务可以改回待办", async (t) => {
+  const { say, request } = await startConversation(t);
+  await say("记一下取快递");
+  assert.match(await say("快递到了吗？"), /「取快递」还没完成/);
+  await say("快递取到了");
+  assert.match(await say("快递到了吗"), /「取快递」已经完成了/);
+  assert.match(await say("快递取好了"), /「取快递」已经完成了/);
+  assert.match(await say("把取快递改回待办"), /已把「取快递」改回待办/);
+  assert.equal((await request("GET", "/api/tasks")).body[0].done, false);
+});
+
+test("问候、致谢和无法识别的说法有对应回复", async (t) => {
+  const { say, request } = await startConversation(t);
+  assert.match(await say("你好"), /你好/);
+  assert.match(await say("谢谢"), /不客气/);
+  assert.match(await say("把洗衣服改名为洗床单"), /可以说/);
+  assert.match(await say("记一下"), /1 至 200 个字符/);
+  assert.deepEqual((await request("GET", "/api/tasks")).body, []);
+});

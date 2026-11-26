@@ -1,200 +1,364 @@
 import type { ChatMessage } from "../shared/chat.ts";
 import type { TaskStore } from "./task-store.ts";
+import {
+  affinity,
+  type Action,
+  type Batch,
+  type Change,
+  type Command,
+  dayWord,
+  daysFromToday,
+  deniesCompletion,
+  isQuestion,
+  localDate,
+  parseCommand,
+  statesCompletion,
+  tidy,
+} from "./nlu.ts";
 import { interpretWithDeepSeek, readIntent } from "./model.ts";
 
 type Task = ReturnType<TaskStore["list"]>[number];
-type Command =
-  | { action: "add"; title: string; dueDate?: string }
-  | { action: "complete" | "delete"; title: string }
-  | { action: "list"; filter: "all" | "open" | "done" | "today" };
+type Addition = Extract<Command, { action: "add" }>;
+type Mutation = Change | Batch | Addition;
+type Step = { description: string; revert: () => void };
+type Pending = { kind: "choice"; action: Action } | { kind: "confirm"; command: Mutation };
 
-const help = "可以说「提醒我买牛奶」「看看我的待办」「牛奶买好了」或「删除买牛奶」。";
+const help =
+  "可以说「记一下洗衣服」新增待办，「看看清单」查询，「衣服洗好了」完成，「删除洗衣服」删除；操作错了回复「撤销」。";
+const chat = {
+  greet: "你好！我是小明。" + help,
+  thanks: "不客气！",
+  help,
+  cancel: "好的，没有需要取消的操作。",
+} as const;
+const verbs = {
+  add: "添加",
+  complete: "完成",
+  delete: "删除",
+  reopen: "恢复",
+} as const;
+const cancelWords = /^(?:算了|取消|不用了|不要|不用|不)$/u;
+const keepList = () => "清单保持原样。" + help;
 
-function localDate(offset = 0) {
-  const date = new Date();
-  date.setDate(date.getDate() + offset);
-  return [
-    date.getFullYear(),
-    String(date.getMonth() + 1).padStart(2, "0"),
-    String(date.getDate()).padStart(2, "0"),
-  ].join("-");
-}
+const isBatch = (command: Mutation): command is Batch =>
+  command.action === "completeAll" || command.action === "deleteAll";
 
-function parseCommand(text: string): Command | undefined {
-  const add = text.match(
-    /^(?:请)?(?:帮我|给我)?(?:再)?(?:记一下|记一条|记下|提醒我|添加(?:一条)?(?:待办|任务)?|新增(?:一条)?(?:待办|任务)?)[：:\s]*(.*)$/u,
+const CONFIRM_TAIL = "吗？请回复“确认”或“取消”。";
+
+/** 小明的追问和确认都写在上一条回复里，刷新页面或重启服务后仍能接上。 */
+function readPending(content: string): Pending | undefined {
+  const choice = content.match(/^你要(删除|完成|恢复)哪一项？请回复序号。\n/u);
+  if (choice) {
+    const actions = { 删除: "delete", 完成: "complete", 恢复: "reopen" } as const;
+    return { kind: "choice", action: actions[choice[1] as keyof typeof actions] };
+  }
+
+  const single = content.match(
+    /^要(添加|删除|完成)待办「([^「」\r\n]+)」吗？请回复“确认”或“取消”。$/u,
   );
-  if (add) {
-    const when = add[1].trim().match(/^(今天|明天|后天)\s*(.*)$/u);
-    if (when)
-      return {
-        action: "add",
-        title: when[2],
-        dueDate: localDate(["今天", "明天", "后天"].indexOf(when[1])),
-      };
-    return { action: "add", title: add[1].trim() };
+  if (single) {
+    const actions = { 添加: "add", 删除: "delete", 完成: "complete" } as const;
+    return {
+      kind: "confirm",
+      command: { action: actions[single[1] as keyof typeof actions], title: single[2] },
+    };
   }
-  if (/今天/u.test(text) && /到期/u.test(text) && /哪些|什么|查看|看看|列出/u.test(text))
-    return { action: "list", filter: "today" };
 
-  if (
-    /^(?:(?:再)?(?:给我|帮我)?(?:看一?看|看看|查看|列出)|我有(?:哪些|什么)|有哪些|还有哪些|清单$|待办$)/u.test(
-      text,
-    ) &&
-    /清单|任务|待办/u.test(text)
-  ) {
-    const filter = /未完成|没完成|待处理/u.test(text)
-      ? "open"
-      : /已完成/u.test(text)
-        ? "done"
-        : "all";
-    return { action: "list", filter };
-  }
-  const remove =
-    text.match(/^(?:请)?(?:帮我)?(?:删掉|删除|移除)\s*(.+)$/u) ??
-    text.match(
-      /^(?:请)?(?:帮我)?(?:把|将)?(.+?)(?:这条(?:任务|待办)?|这项(?:任务|待办)?)?\s*(?:删掉|删除|移除)(?:了|吧)?$/u,
-    );
-  if (remove) return { action: "delete", title: remove[1].trim() };
-  const mark =
-    text.match(/^(?:把|将)?(.+?)(?:标记为|设为)(?:已)?完成$/u) ??
-    text.match(/^(.+?)(?:已经|已)?(?:完成了|做完了|搞定了)$/u);
-  if (mark) return { action: "complete", title: mark[1].trim() };
-  // 中文常把宾语放在句首，例如「衣服洗好了」对应清单里的「洗衣服」。
-  const finished = text.match(
-    /^(.+?)(?:已经|已)?(买|取|洗|写|交|寄|看|读|修|做)(?:好了|完了|到了)$/u,
+  const batch = content.match(
+    /^要(删除全部|删除|完成) (\d+) 条(已完成的)?(?:任务|待办)吗？请回复“确认”或“取消”。$/u,
   );
-  if (finished) return { action: "complete", title: finished[2] + finished[1] };
-  return undefined;
+  if (!batch) return undefined;
+  return {
+    kind: "confirm",
+    command:
+      batch[1] === "完成"
+        ? { action: "completeAll", scope: "open" }
+        : { action: "deleteAll", scope: batch[3] ? "done" : "all" },
+  };
 }
-
-function renderList(tasks: Task[], filter: Extract<Command, { action: "list" }>["filter"]): string {
-  if (filter === "today") {
-    const today = localDate();
-    const due = tasks.filter((task) => !task.done && task.dueDate === today);
-    return due.length ? "今天到期 · " + renderList(due, "open") : "今天没有到期的待办。";
-  }
-  const groups = [];
-  for (const [done, label] of [
-    [false, "待办"],
-    [true, "已完成"],
-  ] as const) {
-    if ((done && filter === "open") || (!done && filter === "done")) continue;
-    const entries = tasks.filter((task) => task.done === done);
-    if (entries.length)
-      groups.push(
-        label +
-          "（" +
-          entries.length +
-          "）\n" +
-          entries
-            .map((task) => "· " + task.title + (task.dueDate ? " · " + task.dueDate : ""))
-            .join("\n"),
-      );
-  }
-  return groups.join("\n\n") || (filter === "all" ? "清单是空的。" : "当前没有符合条件的任务。");
-}
-
-function applyCommand(tasks: TaskStore, command: Command): string {
-  const entries = tasks.list();
-  if (command.action === "list") return renderList(entries, command.filter);
-  const title = command.title.trim();
-  if (!title || title.length > 200) return "请提供 1 至 200 个字符的任务名称。";
-  if (command.action === "add") {
-    const existing = entries.find(
-      (task) => task.title === title && !task.done && task.dueDate === command.dueDate,
-    );
-    if (existing) return "清单里已经有待办「" + title + "」了。";
-    tasks.create(title, command.dueDate);
-    return (
-      "已添加待办「" + title + "」" + (command.dueDate ? "，" + command.dueDate + " 到期。" : "。")
-    );
-  }
-  const exact = entries.filter((task) => task.title === title);
-  let matches = exact.length ? exact : entries.filter((task) => task.title.includes(title));
-  if (command.action === "complete" && matches.some((task) => !task.done))
-    matches = matches.filter((task) => !task.done);
-  if (!matches.length) return "找不到「" + title + "」，可以先说「看看清单」。";
-  if (matches.length > 1) {
-    const verb = command.action === "delete" ? "删除" : "完成";
-    const choices = matches.map(
-      (task, i) =>
-        i +
-        1 +
-        ". " +
-        task.title.replace(/\s+/gu, " ") +
-        (task.dueDate ? " · " + task.dueDate : "") +
-        " · " +
-        (task.done ? "已完成" : "待办") +
-        " #" +
-        task.id.slice(0, 8),
-    );
-    return "你要" + verb + "哪一项？请回复序号。\n" + choices.join("\n");
-  }
-  return changeTask(tasks, command.action, matches[0]);
-}
-
-function changeTask(tasks: TaskStore, action: "delete" | "complete", task: Task) {
-  if (action === "delete") {
-    tasks.remove(task.id);
-    return "已删除「" + task.title + "」。";
-  }
-  if (task.done) return "「" + task.title + "」已经完成了。";
-  tasks.update(task.id, { done: true });
-  return "已完成「" + task.title + "」。";
-}
-
-function answerChoice(tasks: TaskStore, text: string, previous?: ChatMessage) {
-  if (previous?.role !== "assistant") return;
-  const prompt = previous.content.match(/^你要(删除|完成)哪一项？请回复序号。\n/u);
-  if (!prompt) return;
-  if (/^(?:算了|取消|不用了)$/u.test(text)) return "好的，清单保持原样。";
-  const choice = text.match(/^第?([1-9]\d*|[一二两三四五六七八九十])(?:个|项|条)?$/u);
-  if (!choice) return;
-  const index =
-    Number(choice[1]) || "一二三四五六七八九十".indexOf(choice[1].replace("两", "二")) + 1;
-  const line = previous.content.split("\n")[index];
-  const ref = line?.match(/ #([a-f0-9]{8})$/u)?.[1];
-  if (!ref) return previous.content;
-  const matches = tasks.list().filter((task) => task.id.startsWith(ref));
-  if (matches.length !== 1) return "候选任务已变动，请重新查看清单后指定任务。";
-  return changeTask(tasks, prompt[1] === "删除" ? "delete" : "complete", matches[0]);
-}
-
-const verbs = { add: "添加", delete: "删除", complete: "完成" } as const;
 
 export function createAgent(
   tasks: TaskStore,
   interpret = process.env.DEEPSEEK_API_KEY ? interpretWithDeepSeek : undefined,
 ) {
-  return async (messages: ChatMessage[]): Promise<string> => {
-    const raw = messages.at(-1)!.content.trim();
-    const text = raw.replace(/[。！？!?]+$/u, "");
-    const previous = messages.at(-2);
-    if (!/[?？]/u.test(raw)) {
-      const choice = answerChoice(tasks, text, previous);
-      if (choice) return choice;
-      const confirm =
-        previous?.role === "assistant" &&
-        previous.content.match(
-          /^要(添加|删除|完成)待办「([^「」\r\n]+)」吗？请回复“确认”或“取消”。$/u,
-        );
-      if (confirm) {
-        if (/^(取消|不用了|算了)$/u.test(text)) return "已取消。";
-        if (text === "确认") {
-          const action =
-            confirm[1] === "添加" ? "add" : confirm[1] === "删除" ? "delete" : "complete";
-          return applyCommand(tasks, { action, title: confirm[2] });
+  // 只在本次服务运行期间保留，最多撤销最近 50 步。
+  const undoLog: Step[] = [];
+
+  function record(description: string, revert: () => void) {
+    undoLog.push({ description, revert });
+    if (undoLog.length > 50) undoLog.shift();
+  }
+
+  function undo() {
+    const step = undoLog.pop();
+    if (!step) return "没有可以撤销的操作。";
+    step.revert();
+    return "已撤销：" + step.description + "。";
+  }
+
+  function dayName(dueDate: string) {
+    return dayWord(daysFromToday(dueDate)) ?? dueDate;
+  }
+
+  function describeDue(dueDate: string) {
+    const days = daysFromToday(dueDate);
+    return days < 0 ? "已逾期 " + -days + " 天" : dayName(dueDate) + "到期";
+  }
+
+  function describeTask(task: Task) {
+    return (
+      task.title.replace(/\s+/gu, " ") +
+      (task.dueDate ? " · " + describeDue(task.dueDate) : "") +
+      " · " +
+      (task.done ? "已完成" : "待办")
+    );
+  }
+
+  function askChoice(action: Action, matches: Task[]) {
+    return (
+      "你要" +
+      verbs[action] +
+      "哪一项？请回复序号。\n" +
+      matches
+        .map((task, index) => index + 1 + ". " + describeTask(task) + " #" + task.id.slice(0, 8))
+        .join("\n")
+    );
+  }
+
+  function renderList(entries: Task[], query: Extract<Command, { action: "list" }>) {
+    const { filter, dueDate } = query;
+    const onDay = (task: Task) =>
+      !dueDate || (dueDate === "any" ? task.dueDate : task.dueDate === dueDate);
+    if (dueDate && dueDate !== "any" && !entries.some((task) => onDay(task) && !task.done))
+      return dayName(dueDate) + "没有到期的待办。";
+    if (!entries.some(onDay))
+      return filter === "all" && !dueDate ? "清单是空的。" : "当前没有符合条件的任务。";
+
+    // 待办按到期日靠前排列，已完成按创建顺序。
+    const byDue = (a: Task, b: Task) =>
+      (a.dueDate ?? "9999-12-31").localeCompare(b.dueDate ?? "9999-12-31");
+    const groups = [];
+    for (const [done, label] of [
+      [false, "待办"],
+      [true, "已完成"],
+    ] as const) {
+      if ((done && filter === "open") || (!done && filter === "done")) continue;
+      const selected = entries.filter((task) => onDay(task) && task.done === done);
+      if (!selected.length) continue;
+      const scope = dueDate === "any" ? "有到期日的" : dueDate ? dayName(dueDate) + "到期 · " : "";
+      // 已经按某一天筛选时，不必在每条任务后面重复到期日。
+      const showDue = !dueDate || dueDate === "any";
+      groups.push(
+        scope +
+          label +
+          "（" +
+          selected.length +
+          "）\n" +
+          (done ? selected : selected.toSorted(byDue))
+            .map(
+              (task) =>
+                "· " +
+                task.title +
+                (showDue && task.dueDate ? " · " + describeDue(task.dueDate) : ""),
+            )
+            .join("\n"),
+      );
+    }
+    return groups.join("\n\n") || "当前没有符合条件的任务。";
+  }
+
+  /** 精确同名优先；否则按「任务名包含关键词」匹配，完成和查询还接受反向包含。 */
+  function resolve(title: string, action: Action | "status") {
+    const entries = tasks.list();
+    const exact = entries.filter((task) => task.title === title);
+    if (exact.length) return exact;
+    if (title.length < 2) return [];
+    const loose = entries.filter(
+      (task) => task.title.includes(title) || (action !== "delete" && title.includes(task.title)),
+    );
+    const wanted = (task: Task) =>
+      action === "complete" ? !task.done : action === "reopen" ? task.done : true;
+    return loose.some(wanted) ? loose.filter(wanted) : loose;
+  }
+
+  function changeTask(action: Action, task: Task) {
+    if (action === "delete") {
+      const index = tasks.list().findIndex((item) => item.id === task.id);
+      record("删除「" + task.title + "」", () => tasks.insert(task, index));
+      tasks.remove(task.id);
+      return "已删除「" + task.title + "」。";
+    }
+    const done = action === "complete";
+    if (task.done === done)
+      return "「" + task.title + "」" + (done ? "已经完成了。" : "本来就是待办状态。");
+    record(verbs[action] + "「" + task.title + "」", () =>
+      tasks.update(task.id, { done: task.done }),
+    );
+    tasks.update(task.id, { done });
+    return done ? "已完成「" + task.title + "」。" : "已把「" + task.title + "」改回待办。";
+  }
+
+  function batchTargets(command: Batch) {
+    const entries = tasks.list();
+    return command.action === "completeAll"
+      ? entries.filter((task) => !task.done)
+      : entries.filter((task) => command.scope === "all" || task.done);
+  }
+
+  const batchEmpty = (command: Batch) =>
+    command.action === "completeAll" ? "没有待办的任务。" : "没有符合条件的任务。";
+
+  function askConfirm(command: Mutation) {
+    if (!isBatch(command))
+      return "要" + verbs[command.action] + "待办「" + command.title + "」" + CONFIRM_TAIL;
+    const count = batchTargets(command).length;
+    const subject =
+      command.action === "completeAll"
+        ? "完成 " + count + " 条待办"
+        : command.scope === "done"
+          ? "删除 " + count + " 条已完成的任务"
+          : "删除全部 " + count + " 条任务";
+    return "要" + subject + CONFIRM_TAIL;
+  }
+
+  function runBatch(command: Batch) {
+    const entries = tasks.list();
+    const targets = entries.filter((task) =>
+      command.action === "completeAll" ? !task.done : command.scope === "all" || task.done,
+    );
+    if (!targets.length) return batchEmpty(command);
+    const affected = targets.map((task) => ({ task, index: entries.indexOf(task) }));
+    if (command.action === "deleteAll") {
+      record("删除 " + affected.length + " 条任务", () => {
+        for (const { task, index } of affected) tasks.insert(task, index);
+      });
+      for (const { task } of affected) tasks.remove(task.id);
+      return "已删除 " + affected.length + " 条任务。回复「撤销」可以恢复。";
+    }
+    record("完成 " + affected.length + " 条待办", () => {
+      for (const { task } of affected) tasks.update(task.id, { done: false });
+    });
+    for (const { task } of affected) tasks.update(task.id, { done: true });
+    return "已把 " + affected.length + " 条待办标记为完成。";
+  }
+
+  function applyCommand(command: Change | Addition) {
+    const title = command.title.trim();
+    if (command.action === "add") {
+      if (!title || title.length > 200) return "请提供 1 至 200 个字符的任务名称。";
+      // 同名的未完成待办只保留一条；再次提醒时更新到期日。
+      const existing = tasks.list().find((task) => !task.done && task.title === title);
+      if (existing) {
+        if (command.dueDate && command.dueDate !== existing.dueDate) {
+          const previous = existing.dueDate;
+          record("修改「" + title + "」的到期日", () =>
+            tasks.update(existing.id, previous ? { dueDate: previous } : {}),
+          );
+          tasks.update(existing.id, { dueDate: command.dueDate });
+          return (
+            "清单里已有「" +
+            title +
+            "」，已把到期日" +
+            (previous ? "改为" : "设为") +
+            dayName(command.dueDate) +
+            "。"
+          );
         }
+        return (
+          "清单里已经有待办「" +
+          title +
+          "」了" +
+          (existing.dueDate ? "，" + describeDue(existing.dueDate) + "。" : "。")
+        );
       }
+      const task = tasks.create(title, command.dueDate);
+      record(verbs.add + "「" + title + "」", () => tasks.remove(task.id));
+      return (
+        "已添加待办「" +
+        title +
+        "」" +
+        (command.dueDate ? "，" + describeDue(command.dueDate) + "。" : "。")
+      );
     }
-    const command = parseCommand(text);
-    const cautious = /[?？]|(?:吗|么)$|^(?:别|不要|不用)|还没|没有|尚未/u.test(raw);
-    if (command) {
-      if (command.action !== "list" && cautious) return "清单保持原样。" + help;
-      return applyCommand(tasks, command);
+
+    const matches = resolve(title, command.action);
+    if (!matches.length) return "找不到「" + title + "」，可以先说「看看清单」。";
+    return matches.length > 1
+      ? askChoice(command.action, matches)
+      : changeTask(command.action, matches[0]);
+  }
+
+  function answerPending(content: string, text: string) {
+    const pending = readPending(content);
+    if (!pending) return undefined;
+    if (cancelWords.test(text)) return "好的，清单保持原样。";
+
+    if (pending.kind === "choice") {
+      const choice = text.match(/^第?([1-9]\d*|[一二两三四五六七八九十])(?:个|项|条)?$/u);
+      if (!choice) return undefined;
+      const index = /^\d+$/u.test(choice[1])
+        ? Number(choice[1])
+        : "一二三四五六七八九十".indexOf(choice[1].replace("两", "二")) + 1;
+      const line = content.split("\n")[index];
+      const ref = line?.match(/ #([a-f0-9]{8})$/u)?.[1];
+      if (!ref) return content; // 序号超出范围，原样再问一次
+      const matches = tasks.list().filter((task) => task.id.startsWith(ref));
+      if (matches.length !== 1) return "候选任务已变动，请重新查看清单后指定任务。";
+      return changeTask(pending.action, matches[0]);
     }
-    if (!interpret || text.length > 500) return help;
+
+    if (!/^(?:确认|确定|好的|好|是的|对|要|可以|嗯|ok)$/iu.test(text)) return undefined;
+    const { command } = pending;
+    return isBatch(command) ? runBatch(command) : applyCommand(command);
+  }
+
+  /** 按匹配强度挑出这句话可能指的任务；有完整匹配时忽略弱匹配。 */
+  function rank(candidates: Task[], text: string) {
+    const scored = candidates
+      .map((task) => ({ task, level: affinity(task.title, text) }))
+      .filter(
+        (item): item is { task: Task; level: "full" | "partial" } => item.level !== undefined,
+      );
+    const full = scored.filter((item) => item.level === "full");
+    return (full.length ? full : scored).map((item) => item.task);
+  }
+
+  const status = (task: Task) =>
+    "「" +
+    task.title +
+    "」" +
+    (task.done ? "已经完成了。" : "还没完成。") +
+    (!task.done && task.dueDate ? describeDue(task.dueDate) + "。" : "");
+
+  function describe(matches: Task[]) {
+    if (!matches.length) return undefined;
+    return matches.length === 1
+      ? status(matches[0])
+      : "有几条相近的任务：\n" +
+          matches.map((task, index) => index + 1 + ". " + describeTask(task)).join("\n");
+  }
+
+  /** 「衣服洗好了」「快递拿到了」没有指令词，按任务名的字面重合找出说的是哪条待办。 */
+  function guessCompletion(text: string) {
+    if (!statesCompletion(text)) return undefined;
+    const entries = tasks.list();
+    const open = rank(
+      entries.filter((task) => !task.done),
+      text,
+    );
+    if (open.length > 1) return askChoice("complete", open);
+    if (open.length === 1) return changeTask("complete", open[0]);
+    // 「快递取好了」说第二遍时，对应的待办其实已经完成了。
+    const done = rank(
+      entries.filter((task) => task.done),
+      text,
+    );
+    return done.length === 1 ? status(done[0]) : undefined;
+  }
+
+  /** 规则没有识别时，可选用模型解释这一句话。 */
+  async function fallback(raw: string, hesitant: boolean) {
+    if (!interpret || raw.length > 500) return help;
     let inferred;
     try {
       inferred = readIntent(await interpret(raw));
@@ -202,10 +366,65 @@ export function createAgent(
       return help;
     }
     if (!inferred) return help;
-    if (inferred.action === "list") return applyCommand(tasks, inferred);
-    if (cautious) return "清单保持原样。" + help;
-    return (
-      "要" + verbs[inferred.action] + "待办「" + inferred.title + "」吗？请回复“确认”或“取消”。"
-    );
+    if (inferred.action === "list")
+      return renderList(tasks.list(), {
+        action: "list",
+        filter: inferred.filter === "today" ? "open" : inferred.filter,
+        ...(inferred.filter === "today" && { dueDate: localDate() }),
+      });
+    if (hesitant) return keepList();
+    return askConfirm({ action: inferred.action, title: inferred.title });
+  }
+
+  return async (messages: ChatMessage[]): Promise<string> => {
+    const raw = messages.at(-1)!.content.trim();
+    const text = tidy(raw);
+    const previous = messages.at(-2);
+    const question = isQuestion(raw, text);
+    // 疑问、否定和假设都不改动清单。
+    const blocked = question || /^(?:别|不要|不用)/u.test(text) || /还没|没有|尚未/u.test(text);
+
+    if (!question && previous?.role === "assistant") {
+      const answer = answerPending(previous.content, text);
+      if (answer !== undefined) return answer;
+    }
+
+    const command = parseCommand(text, question);
+    // 「我忘记吃药了」不是指令，句末的「了」也不代表做完了。
+    const hesitant = blocked || (!command && deniesCompletion(text));
+    if (!command) {
+      const guessed = hesitant ? undefined : guessCompletion(text);
+      if (guessed) return guessed;
+      // 「牛奶买好了吗？」「牛奶还没买好」只是在说进度，改动清单之前先回答现状。
+      const answer = hesitant ? describe(rank(tasks.list(), text)) : undefined;
+      if (answer) return answer;
+      return fallback(raw, hesitant);
+    }
+
+    switch (command.action) {
+      case "chat":
+        return chat[command.kind];
+      case "list":
+        return renderList(tasks.list(), command);
+      case "undo":
+        return undo();
+      case "add":
+        return hesitant ? keepList() : applyCommand(command);
+      case "complete":
+      case "delete":
+      case "reopen":
+        return hesitant
+          ? (describe(resolve(command.title, "status")) ??
+              describe(rank(tasks.list(), text)) ??
+              keepList())
+          : applyCommand(command);
+      default:
+        if (hesitant) {
+          const entries = tasks.list();
+          const open = entries.filter((task) => !task.done).length;
+          return "现在有 " + open + " 条待办、" + (entries.length - open) + " 条已完成。";
+        }
+        return batchTargets(command).length ? askConfirm(command) : batchEmpty(command);
+    }
   };
 }

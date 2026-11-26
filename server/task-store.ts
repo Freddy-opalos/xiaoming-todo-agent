@@ -14,8 +14,11 @@ type Task = z.infer<typeof storedTask>;
 type TaskChanges = Partial<Pick<Task, "title" | "done" | "dueDate">>;
 
 export interface TaskStore {
+  /** 每次调用都返回新的对象，跨调用比较任务请用 id。 */
   list(): Task[];
   create(title: string, dueDate?: string): Task;
+  /** 把一条任务放回清单的原位置，用于撤销删除。 */
+  insert(task: Task, index?: number): Task;
   update(id: string, changes: TaskChanges): Task | undefined;
   remove(id: string): boolean;
 }
@@ -40,6 +43,13 @@ export function createJsonTaskStore(filename: string): TaskStore {
     create(title, dueDate) {
       const task = { id: randomUUID(), title, done: false, ...(dueDate && { dueDate }) };
       save([...list(), task]);
+      return task;
+    },
+
+    insert(task, index = list().length) {
+      const tasks = list();
+      tasks.splice(Math.max(0, Math.min(index, tasks.length)), 0, task);
+      save(tasks);
       return task;
     },
 
