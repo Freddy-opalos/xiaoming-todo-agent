@@ -429,11 +429,19 @@ test("启动或刷新后的第一句先欢迎，再照常处理这句话", async
   assert.equal((await request("GET", "/api/tasks")).body[0].title, "买牛奶");
   // 第二句起不再重复欢迎语。
   assert.equal(await say("再记一条取快递"), "已添加待办「取快递」。");
-  // 第一句就指代不明时，追问保持固定格式，下一轮仍能按序号选择。
+});
+
+test("首句追问带欢迎语，下一轮仍能选择、确认或取消", async (t) => {
   const other = await startConversation(t);
-  await other.say("记一下取快递");
-  await other.say("记一下寄快递");
+  for (const title of ["取快递", "寄快递"]) await other.request("POST", "/api/tasks", { title });
   const ask = await other.say("删除快递");
-  assert.match(ask, /^你要删除哪一项？请回复序号。\n/u);
+  assert.match(ask, /^你好，欢迎使用小明智能体。\n你要删除哪一项？请回复序号。\n/u);
+  assert.match(await other.say("第九个"), /^你要删除哪一项/u);
   assert.match(await other.say("第一个"), /已删除「取快递」/);
+  for (const answer of ["取消", "确认"]) {
+    const fresh = await startConversation(t, other.filename);
+    assert.match(await fresh.say("都删掉"), /^你好，欢迎使用小明智能体。\n要删除全部 1 条任务吗/u);
+    await fresh.say(answer);
+    assert.equal((await fresh.request("GET", "/api/tasks")).body.length, answer === "取消" ? 1 : 0);
+  }
 });

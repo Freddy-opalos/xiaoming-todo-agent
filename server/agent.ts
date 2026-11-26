@@ -289,7 +289,11 @@ export function createAgent(
       : changeTask(command.action, matches[0]);
   }
 
-  function answerPending(content: string, text: string) {
+  function answerPending(previousReply: string, text: string) {
+    const prefix = welcome + "\n";
+    const content = previousReply.startsWith(prefix)
+      ? previousReply.slice(prefix.length)
+      : previousReply;
     const pending = readPending(content);
     if (!pending) return undefined;
     if (cancelWords.test(text)) return "好的，清单保持原样。";
@@ -431,9 +435,7 @@ export function createAgent(
 
   return async (messages: ChatMessage[]): Promise<string> => {
     const reply = await respond(messages);
-    // 对话里只有这一条消息：启动或刷新页面后的第一句。欢迎语之后照常处理这句话；
-    // 追问和确认的回复有固定格式（下一轮要据此识别），原样返回。
-    if (messages.length > 1 || readPending(reply)) return reply;
+    if (messages.length > 1) return reply;
     if (reply === chat.greet) return welcome + help;
     return welcome + "\n" + reply;
   };
