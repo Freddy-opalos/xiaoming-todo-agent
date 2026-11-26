@@ -3,13 +3,14 @@ import express, { type ErrorRequestHandler } from "express";
 import { chatRequestSchema, type ChatMessage } from "../shared/chat.ts";
 import type { TaskStore } from "./task-store.ts";
 import { taskRouter } from "./tasks.ts";
+import { createAgent } from "./agent.ts";
 
 interface AppDependencies {
-  reply(messages: ChatMessage[]): Promise<string>;
+  reply?(messages: ChatMessage[]): Promise<string>;
   tasks: TaskStore;
 }
 
-export function createApp({ reply, tasks }: AppDependencies) {
+export function createApp({ tasks, reply = createAgent(tasks) }: AppDependencies) {
   const app = express();
   app.use(express.json({ limit: "1mb" }));
 

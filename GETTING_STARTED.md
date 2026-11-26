@@ -5,8 +5,8 @@
 安装 Node.js 24.12 或更高版本（含 npm）。在终端执行以下命令。
 
 ```sh
-git clone https://github.com/TokeNow/todo-agent.git
-cd todo-agent
+git clone https://github.com/Freddy-opalos/xiaoming-todo-agent.git
+cd xiaoming-todo-agent
 npm ci
 npm run dev
 ```
@@ -39,10 +39,10 @@ npm run dev
 ```sh
 curl -sS http://127.0.0.1:3000/api/chat \
   -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"messages":[{"role":"user","content":"提醒我洗衣服"}]}'
 ```
 
-初始响应为 `{"reply":"你好，欢迎使用小明智能体"}`。后续请求可在 `messages` 中按顺序传入之前的用户消息和小明的回复，再追加最新的用户消息。
+空清单上的响应为 `{"reply":"已添加待办「洗衣服」。"}`。后续请求可在 `messages` 中按顺序传入之前的用户消息和小明的回复，再追加最新的用户消息。
 
 创建一条任务，然后检查列表。
 
