@@ -419,3 +419,21 @@ test("问候、致谢和无法识别的说法有对应回复", async (t) => {
   assert.match(await say("记一下"), /1 至 200 个字符/);
   assert.deepEqual((await request("GET", "/api/tasks")).body, []);
 });
+
+test("启动或刷新后的第一句先欢迎，再照常处理这句话", async (t) => {
+  const { say, request } = await startConversation(t);
+  assert.match(
+    await say("帮我记一下买牛奶"),
+    /^你好，欢迎使用小明智能体。\n已添加待办「买牛奶」。$/,
+  );
+  assert.equal((await request("GET", "/api/tasks")).body[0].title, "买牛奶");
+  // 第二句起不再重复欢迎语。
+  assert.equal(await say("再记一条取快递"), "已添加待办「取快递」。");
+  // 第一句就指代不明时，追问保持固定格式，下一轮仍能按序号选择。
+  const other = await startConversation(t);
+  await other.say("记一下取快递");
+  await other.say("记一下寄快递");
+  const ask = await other.say("删除快递");
+  assert.match(ask, /^你要删除哪一项？请回复序号。\n/u);
+  assert.match(await other.say("第一个"), /已删除「取快递」/);
+});

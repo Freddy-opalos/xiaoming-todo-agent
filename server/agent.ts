@@ -23,6 +23,7 @@ type Mutation = Change | Batch | Addition;
 type Step = { description: string; revert: () => void };
 type Pending = { kind: "choice"; action: Action } | { kind: "confirm"; command: Mutation };
 
+const welcome = "你好，欢迎使用小明智能体。";
 const help =
   "可以说「记一下洗衣服」新增待办，「看看清单」查询，「衣服洗好了」完成，「删除洗衣服」删除；操作错了回复「撤销」。";
 const chat = {
@@ -376,7 +377,7 @@ export function createAgent(
     return askConfirm({ action: inferred.action, title: inferred.title });
   }
 
-  return async (messages: ChatMessage[]): Promise<string> => {
+  async function respond(messages: ChatMessage[]): Promise<string> {
     const raw = messages.at(-1)!.content.trim();
     const text = tidy(raw);
     const previous = messages.at(-2);
@@ -426,5 +427,14 @@ export function createAgent(
         }
         return batchTargets(command).length ? askConfirm(command) : batchEmpty(command);
     }
+  }
+
+  return async (messages: ChatMessage[]): Promise<string> => {
+    const reply = await respond(messages);
+    // 对话里只有这一条消息：启动或刷新页面后的第一句。欢迎语之后照常处理这句话；
+    // 追问和确认的回复有固定格式（下一轮要据此识别），原样返回。
+    if (messages.length > 1 || readPending(reply)) return reply;
+    if (reply === chat.greet) return welcome + help;
+    return welcome + "\n" + reply;
   };
 }
